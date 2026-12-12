@@ -1,6 +1,8 @@
 <!-- mcp-name: io.github.DiegoBr4nd/godot-gut-mcp -->
 # Godot GUT MCP
 
+[English](README.en.md) | [Español](README.md)
+
 Servidor MCP que permite a asistentes de IA (Claude, Cursor, etc.) ejecutar las
 pruebas unitarias de tu proyecto Godot con [GUT](https://github.com/bitwes/Gut)
 y leer los resultados de forma estructurada. Está pensado para el ciclo
