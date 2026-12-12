@@ -19,7 +19,7 @@ class GutRunner:
 
     def run(self, gdir=None, gtest=None, include_subdirs=False):
         cmd = [
-            self.godot, "--headless", "-d",
+            self.godot, "--headless",
             "--display-driver", "headless",
             "--audio-driver", "Dummy",
             "--path", self.project,
@@ -39,7 +39,3 @@ class GutRunner:
             env=self.env, timeout=300,
         )
         return proc.stdout
-
-
-
-        
