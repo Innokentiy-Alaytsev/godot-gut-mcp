@@ -29,6 +29,13 @@
           "format": "string",
           "isSecret": false,
           "name": "GODOT_PROJECT_PATH"
+        },
+        {
+          "description": "Timeout in seconds for each Godot process. Defaults to 120 when omitted.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "GODOT_MCP_TIMEOUT"
         }
       ]
     }
