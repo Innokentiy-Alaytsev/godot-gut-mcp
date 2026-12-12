@@ -1,41 +1,120 @@
-import subprocess
+"""Command construction and process control for Godot/GUT."""
+
 import os
+from typing import Sequence
+
+from .process import OutputCallback, ProcessHandle, ProcessManager
 
 
 class GutRunner:
-    """Se comunica con Godot y ejecuta GUT."""
+    """Build Godot command lines and run them through the process manager."""
 
-    def __init__(self):
+    def __init__(self, manager: ProcessManager | None = None) -> None:
         self.godot = os.environ.get("GODOT_PATH", "godot")
         self.project = os.environ.get("GODOT_PROJECT_PATH", ".")
         self.env = {**os.environ, "GODOT_DISABLE_LEAK_CHECKS": "1"}
+        self.manager = manager or ProcessManager()
 
-    def ensure_import(self):
-        subprocess.run(
-            [self.godot, "--headless", "--path", self.project,
-             "--import", "--quit"],
-            capture_output=True, env=self.env, timeout=120,
+    async def ensure_import(
+        self, on_output: OutputCallback | None = None
+    ) -> ProcessHandle:
+        """Import project resources before running tests."""
+        return await self.manager.run(
+            [
+                self.godot,
+                "--headless",
+                "--path",
+                self.project,
+                "--import",
+                "--quit",
+            ],
+            operation="Godot project import",
+            env=self.env,
+            cwd=self.project,
+            on_output=on_output,
         )
 
-    def run(self, gdir=None, gtest=None, include_subdirs=False):
-        cmd = [
-            self.godot, "--headless",
-            "--display-driver", "headless",
-            "--audio-driver", "Dummy",
-            "--path", self.project,
-            "-s", "res://addons/gut/gut_cmdln.gd",
+    def build_test_command(
+        self,
+        gdir: str | None = None,
+        gtest: str | None = None,
+        include_subdirs: bool = False,
+    ) -> list[str]:
+        command = [
+            self.godot,
+            "--headless",
+            "--display-driver",
+            "headless",
+            "--audio-driver",
+            "Dummy",
+            "--path",
+            self.project,
+            "-s",
+            "res://addons/gut/gut_cmdln.gd",
             "-gexit",
         ]
         if gdir:
-            cmd.append(f"-gdir={gdir}")
+            command.append(f"-gdir={gdir}")
             if include_subdirs:
-                cmd.append("-ginclude_subdirs")
+                command.append("-ginclude_subdirs")
         if gtest:
-            cmd.append(f"-gtest={gtest}")
+            command.append(f"-gtest={gtest}")
+        return command
 
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            env=self.env, timeout=300,
+    async def run_tests(
+        self,
+        gdir: str | None = None,
+        gtest: str | None = None,
+        include_subdirs: bool = False,
+        on_output: OutputCallback | None = None,
+        operation: str | None = None,
+    ) -> ProcessHandle:
+        return await self.manager.run(
+            self.build_test_command(
+                gdir=gdir,
+                gtest=gtest,
+                include_subdirs=include_subdirs,
+            ),
+            operation=operation or "GUT test suite",
+            env=self.env,
+            cwd=self.project,
+            on_output=on_output,
         )
-        return proc.stdout
+
+    def build_command(self, args: Sequence[str]) -> list[str]:
+        """Build a Godot command, adding the project path unless present."""
+        arguments = list(args)
+        if not any(
+            argument == "--path" or argument.startswith("--path=")
+            for argument in arguments
+        ):
+            arguments = ["--path", self.project, *arguments]
+        return [self.godot, *arguments]
+
+    async def run_args(
+        self,
+        args: Sequence[str],
+        operation: str,
+        on_output: OutputCallback | None = None,
+    ) -> ProcessHandle:
+        return await self.manager.run(
+            self.build_command(args),
+            operation=operation,
+            env=self.env,
+            cwd=self.project,
+            on_output=on_output,
+        )
+
+    async def start_args(
+        self,
+        args: Sequence[str],
+        operation: str,
+        on_output: OutputCallback | None = None,
+    ) -> ProcessHandle:
+        return await self.manager.start(
+            self.build_command(args),
+            operation=operation,
+            env=self.env,
+            cwd=self.project,
+            on_output=on_output,
+        )
