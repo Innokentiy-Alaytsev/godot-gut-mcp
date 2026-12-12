@@ -49,6 +49,7 @@ Add this to your `claude_desktop_config.json`:
 
 | Tool | What it does |
 |---|---|
+| `import_project_resources` | Imports pending or changed Godot assets on demand, optionally in the background |
 | `run_all_tests` | Runs the full test suite and returns a structured summary |
 | `run_test_file` | Runs one test script |
 | `get_failures` | Returns only failed tests, including the error message and line |
@@ -56,6 +57,53 @@ Add this to your `claude_desktop_config.json`:
 | `get_process_status` | Returns the state and recent output of a tracked process |
 | `wait_for_process` | Waits for a background process to finish |
 | `cancel_process` | Stops a tracked process and its child processes |
+
+## Resource import
+
+Godot must import non-native source assets into `res://.godot/imported/` before
+the Resource Loader can load them. This server does **not** import
+automatically, so test runs stay fast unless you explicitly ask for an import.
+Import is manual and slow: its cost scales with the changed assets and can reach
+minutes or more on large projects. All processes are killed after
+`GODOT_MCP_TIMEOUT` (default 120 seconds), including background imports started
+with `wait=false`. `GODOT_MCP_TIMEOUT` is configured in the MCP server
+environment, not per call; if an import is killed by the timeout, ask the user to
+raise it rather than retrying (a server restart is required).
+
+Call `import_project_resources`, or set `import_resources=true` on
+`run_all_tests`, `run_test_file`, `get_failures`, or `run_godot`, only when an
+importable asset was added or changed since the last import:
+
+- images: `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.tga`, `.bmp`, `.exr`,
+  `.hdr`, `.dds`, `.ktx`
+- audio: `.wav`, `.ogg`, `.mp3`
+- fonts: `.ttf`, `.ttc`, `.otf`, `.otc`, `.woff`, `.woff2`, `.fnt`
+- 3D models/scenes: `.glb`, `.gltf`, `.fbx`, `.obj`, `.dae`, `.blend`
+- video: `.ogv`
+- translations: `.csv`, `.po`
+
+Do **not** import for `.gd` scripts, `.tscn`/`.scn` scenes, `.tres`/`.res`
+resources, `.gdshader`/`.gdshaderinc` shaders, or `.json`/`.txt`/`.cfg` data.
+Godot loads those directly; a `.tscn` or `.gd` file never needs import itself. A
+new scene or script that references an importable asset still requires importing
+that asset. Also import when `.godot/imported/` is missing. The same editor scan
+refreshes Godot's global class cache, so it can also fix an unresolved newly
+added `class_name` even though the `.gd` file itself is not imported.
+
+`import_project_resources` runs `godot --headless --path <project> --import`, so
+it imports only pending or changed assets. Prefer calling it once when several
+runs need the same assets instead of enabling the per-run option repeatedly.
+
+Set `wait=false` to start the import in the background. The tool returns
+immediately with a `process_id`; use `get_process_status` to check it,
+`wait_for_process` to wait for completion, or `cancel_process` to stop it. The
+server serializes imports and test runs, so a background import blocks tests
+until it finishes. Avoid starting `run_godot` during a background import: it is
+not serialized and uses the same `.godot` cache.
+
+Failure behavior: test tools continue after a non-zero import and add
+`import_warning`; `run_godot` and `import_project_resources` return an error.
+Timeouts and cancellations stop the run.
 
 ## Process control
 
@@ -83,8 +131,9 @@ server reports a count rather than a percentage.
 
 ### Timeout
 
-The timeout applies to every Godot process, including the project import step.
-When it expires, the server terminates the process tree (on Windows with
+The timeout applies to every Godot process, including `import_project_resources`
+and the optional import step requested by `import_resources=true`. When it
+expires, the server terminates the process tree (on Windows with
 `taskkill /T /F`; on POSIX with `SIGKILL` to the process group) and returns a
 structured error containing the operation name, timeout value, duration, and
 captured output.
