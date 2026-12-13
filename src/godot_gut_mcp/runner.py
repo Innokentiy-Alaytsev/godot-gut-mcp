@@ -15,24 +15,39 @@ class GutRunner:
         self.env = {**os.environ, "GODOT_DISABLE_LEAK_CHECKS": "1"}
         self.manager = manager or ProcessManager()
 
-    async def ensure_import(
+    def build_import_command(self) -> list[str]:
+        """Build the command that imports pending or changed project assets."""
+        return [
+            self.godot,
+            "--headless",
+            "--path",
+            self.project,
+            "--import",
+        ]
+
+    async def start_import(
         self, on_output: OutputCallback | None = None
     ) -> ProcessHandle:
-        """Import project resources before running tests."""
-        return await self.manager.run(
-            [
-                self.godot,
-                "--headless",
-                "--path",
-                self.project,
-                "--import",
-                "--quit",
-            ],
+        """Start a project import without waiting for it to finish."""
+        return await self.manager.start(
+            self.build_import_command(),
             operation="Godot project import",
             env=self.env,
             cwd=self.project,
             on_output=on_output,
         )
+
+    async def import_resources(
+        self, on_output: OutputCallback | None = None
+    ) -> ProcessHandle:
+        """Import pending or changed project assets and wait for completion.
+
+        ``--import`` starts the Godot editor headlessly, imports only the
+        source assets that need it (for example images, audio, fonts and 3D
+        models), and quits. Scripts and native resources are not imported.
+        """
+        handle = await self.start_import(on_output=on_output)
+        return await handle.wait()
 
     def build_test_command(
         self,
