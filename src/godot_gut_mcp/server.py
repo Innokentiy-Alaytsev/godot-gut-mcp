@@ -1,21 +1,37 @@
 """MCP server that runs Godot/GUT tests through an asynchronous process manager."""
 
 import asyncio
+import copy
+import json
+import re
 from contextlib import asynccontextmanager
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import CallToolResult, TextContent
 
-from .parser import parse_gut_output
+from .parser import (
+    INVALID_RESULTS,
+    ResultsFile,
+    gut_version_warning,
+    parse_gut_output,
+    parse_gut_xml,
+)
 from .process import ProcessHandle
 from .progress import ProgressReporter
 from .runner import GutRunner
 
 runner = GutRunner()
 processes = runner.manager
+results_file = ResultsFile()
+_last_test_run: dict[str, Any] | None = None
 
 _IMPORT_OPERATION = "Godot project import"
 _IMPORT_PREPARING = "preparing - importing project resources"
+_HOOK_FAILURE_RE = re.compile(
+    r"before_all/after_all assert failed|assert\(s\) in before_all/after_all",
+    re.IGNORECASE,
+)
 
 _import_lock = asyncio.Lock()
 _import_tasks: set[asyncio.Task[None]] = set()
@@ -40,26 +56,65 @@ was added or changed and the next run loads it, or when `.godot/imported/` is
 missing or a new class_name is unresolved. Scripts, scenes, resources, shaders
 and json/txt/cfg load directly. Processes are killed after GODOT_MCP_TIMEOUT
 (default 120s), which also applies with wait=false. If killed by this timeout,
-stop and ask the user to raise it (server restart required); do not retry.\
+stop and ask the user to raise it (server restart required); do not retry.
+GUT 9.5.0 or newer is required. Older GUT versions are still attempted, but their
+runs carry a gut_version_warning because failure messages may break the results.\
 """
 
 mcp = FastMCP("godot-gut", lifespan=lifespan, instructions=_IMPORT_RULES)
-
-
-def _has_test_results(parsed: dict[str, Any]) -> bool:
-    summary = parsed.get("summary") or {}
-    if parsed.get("tests"):
-        return True
-    return any(
-        int(summary.get(key) or 0)
-        for key in ("passing", "failing", "risky", "pending")
-    )
 
 
 def _mark_incomplete(payload: dict[str, Any]) -> None:
     summary = payload.get("summary")
     if isinstance(summary, dict):
         summary["all_passed"] = False
+
+
+def _read_results() -> dict[str, Any]:
+    """Adopt and parse the current results file."""
+    results_file.adopt()
+    parsed = parse_gut_xml(results_file.read())
+    if results_file.error:
+        parsed["results_valid"] = False
+        parsed["results_error"] = results_file.error
+    return parsed
+
+
+def _last_result_payload(
+    payload: dict[str, Any],
+    result: ProcessHandle | None,
+    parsed: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize the last-run payload to the same schema for every outcome."""
+    normalized = dict(payload)
+    if parsed is not None:
+        normalized.setdefault("summary", parsed.get("summary") or {})
+        normalized.setdefault("tests", parsed.get("tests") or [])
+    summary = normalized.setdefault("summary", {})
+    normalized.setdefault("tests", [])
+    normalized.setdefault("error", None)
+    if "status" not in normalized:
+        normalized["status"] = (
+            "completed"
+            if summary.get("all_passed", True)
+            else "tests_failed"
+        )
+    if result is not None:
+        normalized.setdefault("process_id", result.process_id)
+        normalized.setdefault("process", process_info(result))
+    return normalized
+
+
+def process_info(result: ProcessHandle) -> dict[str, Any]:
+    return {
+        "process_id": result.process_id,
+        "status": result.status,
+        "exit_code": result.exit_code,
+        "duration_seconds": round(result.duration_seconds, 3),
+        "timed_out": result.timed_out,
+        "cancelled": result.cancelled,
+        **({"error": result.error} if result.error else {}),
+    }
 
 
 def _import_error(result: ProcessHandle) -> str:
@@ -75,32 +130,42 @@ def _import_error(result: ProcessHandle) -> str:
 
 def _import_summary(result: ProcessHandle) -> dict[str, Any]:
     """Return compact metadata about an import process."""
-    summary: dict[str, Any] = {
-        "process_id": result.process_id,
-        "status": result.status,
-        "exit_code": result.exit_code,
-        "duration_seconds": round(result.duration_seconds, 3),
+    return {
+        **process_info(result),
         "timeout_seconds": result.timeout_seconds,
-        "timed_out": result.timed_out,
-        "cancelled": result.cancelled,
     }
-    if result.error:
-        summary["error"] = result.error
-    if result.status != "completed":
-        summary["output_tail"] = result.output_text[-2000:]
-    return summary
+
+
+def _import_status(result: ProcessHandle) -> dict[str, Any]:
+    """Short import outcome for test runs, without raw process output."""
+    if result.timed_out:
+        return {
+            "status": "timeout",
+            "error": f"Import timed out after {result.timeout_seconds:g}s.",
+        }
+    if result.cancelled:
+        return {"status": "cancelled", "error": "Import was cancelled."}
+    if result.exit_code not in (0, None):
+        return {
+            "status": "failed",
+            "exit_code": result.exit_code,
+            "errors": parse_gut_output(result.output_text)["errors"][:20],
+        }
+    return {"status": "ok"}
 
 
 def _finished_payload(
     result: ProcessHandle,
     *,
-    tail: int = 20000,
     import_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    payload = result.snapshot(tail=tail)
+    payload = process_info(result)
     if result.timed_out or result.cancelled:
         payload["status"] = "error"
         payload["error"] = result.error or "Godot process was terminated."
+    info = parse_gut_output(result.output_text)
+    if info["orphans"]:
+        payload["orphans"] = info["orphans"]
     if import_info is not None:
         payload["import"] = import_info
     return payload
@@ -109,66 +174,192 @@ def _finished_payload(
 def _tests_payload(
     result: ProcessHandle,
     parsed: dict[str, Any],
-    import_warning: str | None = None,
+    import_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge parsed GUT results with the process outcome."""
+    info = parse_gut_output(result.output_text)
+    unreported = int(parsed.pop("unreported_failures", 0) or 0)
+    suite_failures = int(parsed.pop("suite_failures", 0) or 0)
+    has_pending = bool(parsed.pop("has_pending", False))
+    valid = bool(parsed.pop("results_valid", False))
+    results_error = parsed.pop("results_error", None)
     payload = dict(parsed)
-    payload["process"] = result.snapshot(tail=4000)
-    if import_warning:
-        payload["import_warning"] = import_warning
+    payload["_orphans"] = info["orphans"]
+    payload["_orphan_count"] = info["orphan_count"]
+    if import_status is not None:
+        payload["import"] = import_status
+    warning = gut_version_warning(result.output_text)
+    if warning:
+        payload["gut_version_warning"] = warning
+
+    def fail(error: str, details: list[str] | None = None) -> dict[str, Any]:
+        payload["status"] = "error"
+        payload["error"] = error
+        if details:
+            payload["errors"] = details
+        _mark_incomplete(payload)
+        return payload
 
     if result.timed_out or result.cancelled:
-        payload["status"] = "error"
-        payload["error"] = (
-            result.error or "Godot process was stopped before the tests completed."
-        )
         payload["timed_out"] = result.timed_out
         payload["timeout_seconds"] = result.timeout_seconds
-        _mark_incomplete(payload)
-        return payload
+        return fail(
+            result.error or "Godot process was stopped before the tests completed."
+        )
 
     if result.error and result.exit_code is None:
-        payload["status"] = "error"
-        payload["error"] = result.error
-        _mark_incomplete(payload)
-        return payload
+        return fail(result.error)
 
+    if not valid:
+        return fail(results_error or INVALID_RESULTS, info["errors"] or None)
+
+    summary = payload.get("summary") or {}
+    failing = int(summary.get("failing") or 0)
     if result.exit_code not in (0, None):
-        summary = parsed.get("summary") or {}
-        has_summary = any(
-            int(summary.get(key) or 0)
-            for key in ("passing", "failing", "risky", "pending")
+        summary["all_passed"] = False
+
+    if not payload.get("tests"):
+        error = (
+            "GUT ran no tests; check test_dir, the test file prefix/suffix, "
+            "or the test collection."
         )
-        if not _has_test_results(parsed):
-            payload["status"] = "error"
-            payload["error"] = (
+        if info["hook_failures"]:
+            error += f" {info['hook_failures']} assertion(s) failed in before_all/after_all."
+        return fail(error, info["errors"] or None)
+
+    if _HOOK_FAILURE_RE.search(result.output_text):
+        payload["suite_failure_warning"] = (
+            f"{info['hook_failures']} assertion(s) failed in before_all/after_all; "
+            "they are not listed under tests."
+            if info["hook_failures"]
+            else "GUT reported a before_all/after_all assertion failure; it is not "
+            "listed under tests."
+        )
+    elif suite_failures:
+        payload["suite_failure_warning"] = (
+            f"GUT reported {suite_failures} failing assertion(s) in test suites "
+            "that have no failed test cases; before_all/after_all failures are "
+            "counted at suite level and are not listed under tests."
+        )
+
+    if unreported and has_pending and not failing and unreported == 1:
+        message = (
+            "One test has both failing and pending markers; GUT exports it as "
+            "pending without a failure element, so its assertion detail is "
+            "not available."
+        )
+        if result.exit_code not in (0, None):
+            message += f" Godot exited with code {result.exit_code}."
+        return fail(message)
+
+    if unreported or (result.exit_code not in (0, None) and failing == 0):
+        if unreported:
+            message = (
+                f"GUT reported {unreported} failing assertion(s) outside of "
+                "test cases, such as before_all/after_all failures."
+            )
+            if result.exit_code not in (0, None):
+                message += f" Godot exited with code {result.exit_code}."
+        else:
+            message = (
                 result.error or f"Godot process exited with code {result.exit_code}."
             )
-            _mark_incomplete(payload)
-            return payload
-        if not has_summary:
-            payload["status"] = "error"
-            payload["error"] = (
-                result.error
-                or f"Godot process exited with code {result.exit_code} "
-                "before reporting a test summary."
-            )
-            _mark_incomplete(payload)
-            return payload
+        return fail(message)
 
     return payload
 
 
+def _stamp_tests_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Mark the run outcome: ``None`` when the run failed, else all_passed."""
+    summary = payload.get("summary") or {}
+    if payload.get("status") == "error":
+        passed = None
+    else:
+        passed = bool(summary.get("all_passed"))
+    payload["_passed"] = passed
+    return payload
+
+
+def _test_run_view(payload: dict[str, Any] | None) -> dict[str, Any]:
+    """Build the agent-facing result of a test run.
+
+    Tests are grouped by outcome; entries omit their status because the list
+    name already states it.  Full process output is kept only for error runs.
+    """
+    if payload is None:
+        return {"error": "No test run results are available."}
+
+    passed = payload.get("_passed")
+    tests = payload.get("tests") or []
+
+    def group(name: str) -> list[dict[str, Any]]:
+        return [
+            {
+                key: test[key]
+                for key in ("file", "test", "message", "line")
+                if key in test
+            }
+            for test in tests
+            if test.get("status") == name
+        ]
+
+    view: dict[str, Any] = {
+        "status": "passed" if passed else ("failed" if passed is False else "error"),
+        "error": payload.get("error"),
+        "summary": payload.get("summary") or {},
+        "tests": {
+            "failed": group("failed"),
+            "risky": group("risky"),
+            "pending": group("pending"),
+            "passed": _passed_by_file(tests),
+        },
+    }
+
+    if payload.get("errors"):
+        view["errors"] = payload["errors"]
+
+    orphans = payload.get("_orphans") or []
+    orphan_count = payload.get("_orphan_count")
+    if orphans or orphan_count:
+        view["orphans"] = {
+            "count": len(orphans) or orphan_count or 0,
+            "leaks": orphans,
+        }
+
+    import_status = payload.get("import")
+    if import_status is not None:
+        view["import"] = import_status
+
+    warnings = {
+        key: payload[flag]
+        for key, flag in (
+            ("gut_version", "gut_version_warning"),
+            ("suite_failure", "suite_failure_warning"),
+        )
+        if payload.get(flag)
+    }
+    if warnings:
+        view["warnings"] = warnings
+
+    return view
+
+
+def _passed_by_file(tests: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Passed test names grouped by file, so same-named tests stay distinct."""
+    passed: dict[str, list[str]] = {}
+    for test in tests:
+        if test.get("status") == "passed":
+            passed.setdefault(test.get("file") or "", []).append(test["test"])
+    return passed
+
+
 def _process_error(result: ProcessHandle, message: str | None = None) -> dict[str, Any]:
+    info = process_info(result)
     return {
+        **info,
         "status": "error",
         "error": message or result.error or "Godot process failed.",
-        "process_id": result.process_id,
-        "timed_out": result.timed_out,
         "timeout_seconds": result.timeout_seconds,
-        "exit_code": result.exit_code,
-        "duration_seconds": round(result.duration_seconds, 3),
-        "process": result.snapshot(tail=4000),
     }
 
 
@@ -214,42 +405,75 @@ async def _run_tests(
     operation: str,
     ctx: Context | None,
 ) -> dict[str, Any]:
+    global _last_test_run
+
     reporter = ProgressReporter(ctx, operation)
     await reporter.start()
 
-    import_warning = None
-    import_info = None
+    import_status = None
     async with _import_lock:
         if import_resources:
             await reporter.update(_IMPORT_PREPARING, force=True)
-            import_result, import_info, import_error = await _run_import(
+            import_result, _import_info, import_error = await _run_import(
                 fatal_nonzero=False
             )
             if import_error:
                 await reporter.update(f"not started - {import_error}", force=True)
                 message = f"GUT tests could not start: {import_error}"
-                return _process_error(import_result, message)
-            if import_result.exit_code not in (0, None):
-                import_warning = (
-                    f"Godot project import exited with code {import_result.exit_code}; "
-                    "tests were still started."
+                payload = _stamp_tests_payload(
+                    _last_result_payload(
+                        _process_error(import_result, message), import_result
+                    )
                 )
+                _last_test_run = payload
+                return _test_run_view(payload)
+            import_status = _import_status(import_result)
 
         await reporter.update("running", force=True)
-        result = await runner.run_tests(
-            gdir=gdir,
-            gtest=gtest,
-            include_subdirs=include_subdirs,
-            on_output=reporter.feed,
-            operation=operation,
-        )
+        results_file.reset()
+        try:
+            result = await runner.run_tests(
+                gdir=gdir,
+                gtest=gtest,
+                include_subdirs=include_subdirs,
+                junit_xml_file=results_file.path,
+                on_output=reporter.feed,
+                operation=operation,
+            )
+        except asyncio.CancelledError:
+            _last_test_run = _stamp_tests_payload(
+                _last_result_payload(
+                    {
+                        "status": "error",
+                        "error": "GUT test run was cancelled.",
+                        "cancelled": True,
+                    },
+                    None,
+                    _read_results(),
+                )
+            )
+            if import_status is not None:
+                _last_test_run["import"] = import_status
+            raise
+        except Exception as exc:
+            _last_test_run = _stamp_tests_payload(
+                _last_result_payload(
+                    {"status": "error", "error": f"GUT test run failed: {exc}"},
+                    None,
+                    _read_results(),
+                )
+            )
+            if import_status is not None:
+                _last_test_run["import"] = import_status
+            raise
+        finally:
+            results_file.adopt()
 
-    parsed = parse_gut_output(result.output_text)
+    parsed = _read_results()
     await reporter.finish(result, summary=parsed.get("summary"))
-    payload = _tests_payload(result, parsed, import_warning)
-    if import_info is not None:
-        payload["import"] = import_info
-    return payload
+    payload = _tests_payload(result, parsed, import_status)
+    _last_test_run = _stamp_tests_payload(payload)
+    return _test_run_view(payload)
 
 
 @mcp.tool()
@@ -278,12 +502,12 @@ async def import_project_resources(wait: bool = True, ctx: Context = None) -> di
         if process.is_running:
             _release_import_lock_when_done(process)
             await reporter.update("running", force=True)
-            return process.snapshot(tail=4000)
+            return process_info(process)
         _import_lock.release()
         await reporter.finish(process)
         if process.status != "completed":
             return _process_error(process)
-        return process.snapshot(tail=4000)
+        return process_info(process)
 
     reporter = ProgressReporter(ctx, _IMPORT_OPERATION)
     await reporter.start()
@@ -293,7 +517,7 @@ async def import_project_resources(wait: bool = True, ctx: Context = None) -> di
     await reporter.finish(result)
     if error:
         return _process_error(result, error)
-    return result.snapshot(tail=4000)
+    return process_info(result)
 
 
 @mcp.tool()
@@ -302,13 +526,31 @@ async def run_all_tests(
     import_resources: bool = False,
     ctx: Context = None,
 ) -> dict:
-    """Run every GUT test under test_dir and return a structured summary.
+    """Run every GUT test under test_dir and return the test run result.
 
-    Godot runs in a separate process, so the MCP server stays responsive while
-    the suite is running.
+    status is "passed", "failed" (some tests failed), or "error" (the run could
+    not complete; see error).  summary holds the counts: passing, failing,
+    risky, pending and all_passed.
+
+    tests groups every testcase by status:
+    - failed: list of {file, test, message, line}, where line is the assertion's
+      line in the test file;
+    - risky: list of {file, test}, no message;
+    - pending: list of {file, test, message}, the text passed to pending();
+    - passed: {file: [test names]} - names only, no message.
+
+    errors lists GUT's own error lines when the run could not complete.
+    orphans appears only when leaked nodes were detected, as
+    {count, leaks: [{test, source}]}; source is the script/class that leaked,
+    test is the scope in which GUT noticed it.
+    warnings appears when a warning applies (gut_version, suite_failure).
+    import appears when import_resources was requested, as {status}.
+    Raw Godot output is never included.
 
     import_resources: Import changed assets first. Default false. A non-zero
-    import exit still runs tests and adds import_warning.
+    import exit still runs tests and reports `import.status` as "failed" (with
+    exit_code and errors); an import that times out or is cancelled stops the
+    run with `status` "error".
     """
     return await _run_tests(
         gdir=test_dir,
@@ -328,8 +570,12 @@ async def run_test_file(
 ) -> dict:
     """Run a single GUT test script, for example res://test/test_player.gd.
 
+    Returns the same result shape as run_all_tests.
+
     import_resources: Import changed assets first. Default false. A non-zero
-    import exit still runs tests and adds import_warning.
+    import exit still runs tests and reports `import.status` as "failed" (with
+    exit_code and errors); an import that times out or is cancelled stops the
+    run with `status` "error".
     """
     return await _run_tests(
         gdir=None,
@@ -342,29 +588,29 @@ async def run_test_file(
 
 
 @mcp.tool()
-async def get_failures(
-    test_dir: str = "res://test",
-    import_resources: bool = False,
-    ctx: Context = None,
-) -> list:
-    """Return only the failed tests from a full suite run.
+def get_failures() -> Any:
+    """Return only the failed tests from the last test run without running GUT again.
 
-    import_resources: Import changed assets first. Default false. A non-zero
-    import exit still runs tests and adds import_warning.
+    Returns an object with one key, ``failures``:
+    - a list of failed tests when the run completed;
+    - an empty list when every test passed;
+    - null when there are no results or the run itself errored (use the run
+      tool result for the error).
     """
-    payload = await _run_tests(
-        gdir=test_dir,
-        gtest=None,
-        include_subdirs=True,
-        import_resources=import_resources,
-        operation="GUT test suite",
-        ctx=ctx,
+    run = _last_test_run
+    if run is None or run.get("_passed") is None:
+        failures = None
+    else:
+        failures = copy.deepcopy(_test_run_view(run)["tests"]["failed"])
+    # A root null is lost by the SDK's content conversion, so always send JSON.
+    return CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=json.dumps({"failures": failures}, indent=2),
+            )
+        ]
     )
-    if payload.get("status") == "error":
-        return [payload]
-    return [
-        test for test in payload.get("tests", []) if test.get("status") == "failed"
-    ]
 
 
 @mcp.tool()
@@ -394,13 +640,14 @@ async def run_godot(
     if import_resources:
         await reporter.update(_IMPORT_PREPARING, force=True)
         async with _import_lock:
-            import_result, import_info, import_error = await _run_import(
+            import_result, _import_info, import_error = await _run_import(
                 fatal_nonzero=True
             )
         if import_error:
             await reporter.update(f"not started - {import_error}", force=True)
             message = f"Godot command was not started: {import_error}"
             return _process_error(import_result, message)
+        import_info = _import_status(import_result)
 
     process = await runner.start_args(
         args,
@@ -410,7 +657,7 @@ async def run_godot(
     if process.is_running:
         await reporter.update("running", force=True)
     if not wait:
-        payload = process.snapshot(tail=4000)
+        payload = process_info(process)
         if process.status in ("failed", "timed_out", "cancelled"):
             payload = _process_error(process)
         if import_info is not None:
@@ -419,19 +666,22 @@ async def run_godot(
 
     result = await process.wait()
     await reporter.finish(result)
-    return _finished_payload(result, tail=20000, import_info=import_info)
+    payload = _finished_payload(result)
+    if import_info is not None:
+        payload["import"] = import_info
+    return payload
 
 
 @mcp.tool()
 def get_process_status(process_id: str) -> dict:
-    """Return the current state and recent output of a tracked Godot process."""
+    """Return the current state of a tracked Godot process."""
     process = processes.get(process_id)
     if process is None:
         return {
             "status": "not_found",
             "error": f"No tracked process with id {process_id!r}.",
         }
-    return process.snapshot(tail=4000)
+    return process_info(process)
 
 
 @mcp.tool()
@@ -449,7 +699,7 @@ async def wait_for_process(process_id: str, ctx: Context = None) -> dict:
         await reporter.update("running", force=True)
     result = await process.wait()
     await reporter.finish(result)
-    return _finished_payload(result, tail=20000)
+    return _finished_payload(result)
 
 
 @mcp.tool()
@@ -462,7 +712,7 @@ async def cancel_process(process_id: str) -> dict:
             "error": f"No tracked process with id {process_id!r}.",
         }
     result = await process.cancel()
-    return result.snapshot(tail=4000)
+    return process_info(result)
 
 
 def main():

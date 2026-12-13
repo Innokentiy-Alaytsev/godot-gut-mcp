@@ -12,8 +12,10 @@ y leer los resultados de forma estructurada. Está pensado para el ciclo
 
 - Python 3.10 o superior
 - Godot 4.x
-- [GUT 9.x](https://github.com/bitwes/Gut) instalado en tu proyecto
-  (`res://addons/gut/`)
+- [GUT 9.5.0+](https://github.com/bitwes/Gut) instalado en tu proyecto
+  (`res://addons/gut/`). Las versiones anteriores de GUT se siguen intentando,
+  pero las ejecuciones devuelven `gut_version_warning` porque sus resultados
+  pueden estar incompletos o no ser interpretables.
 
 ## Instalación
 
@@ -52,11 +54,11 @@ Añade esto a tu archivo `claude_desktop_config.json`:
 | Herramienta | Qué hace |
 |---|---|
 | `import_project_resources` | Importa bajo demanda los recursos de Godot pendientes o modificados, opcionalmente en segundo plano |
-| `run_all_tests` | Ejecuta toda la suite de pruebas y devuelve un resumen estructurado |
+| `run_all_tests` | Ejecuta toda la suite de pruebas y devuelve el resultado compacto |
 | `run_test_file` | Ejecuta un archivo de pruebas concreto |
-| `get_failures` | Devuelve solo las pruebas que fallaron, con el mensaje y la línea del error |
+| `get_failures` | Devuelve las pruebas que fallaron en la última ejecución, sin volver a ejecutarlas |
 | `run_godot` | Ejecuta Godot con una lista arbitraria de argumentos |
-| `get_process_status` | Devuelve el estado y la salida reciente de un proceso monitorizado |
+| `get_process_status` | Devuelve el estado de un proceso monitorizado |
 | `wait_for_process` | Espera a que termine un proceso en segundo plano |
 | `cancel_process` | Detiene un proceso monitorizado y sus procesos hijos |
 
@@ -75,7 +77,7 @@ espera, pide al usuario que lo aumente en lugar de reintentar (requiere reinicia
 el servidor).
 
 Llama a `import_project_resources`, o usa `import_resources=true` en
-`run_all_tests`, `run_test_file`, `get_failures` o `run_godot`, solo cuando se
+`run_all_tests`, `run_test_file` o `run_godot`, solo cuando se
 haya añadido o modificado un recurso importable desde la última importación:
 
 - imágenes: `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.tga`, `.bmp`, `.exr`,
@@ -109,7 +111,7 @@ iniciar `run_godot` durante una importación en segundo plano: no está serializ
 y usa la misma caché `.godot`.
 
 Comportamiento ante fallos: los tests continúan tras una importación con código
-distinto de cero y añaden `import_warning`; `run_godot` e
+distinto de cero y lo reportan en `import` con `status: "failed"`; `run_godot` e
 `import_project_resources` devuelven un error. Los timeouts y cancelaciones
 detienen la ejecución.
 
@@ -145,24 +147,47 @@ El tiempo de espera se aplica a cada proceso de Godot, incluido
 `import_project_resources` y el paso de importación opcional solicitado con
 `import_resources=true`. Cuando expira, el servidor termina el árbol de procesos
 (en Windows con `taskkill /T /F`; en POSIX con `SIGKILL` al grupo de procesos) y
-devuelve un error estructurado con el nombre de la operación, el valor del
-tiempo de espera, la duración y la salida capturada.
+devuelve un error estructurado con el id del proceso, su estado, el código de
+salida, la duración y el tiempo de espera.
 
 ## Ejemplo de respuesta
 
 ```json
 {
-  "summary": { "passing": 1, "failing": 1, "all_passed": false },
-  "tests": [
-    {
-      "test": "test_suma_basica",
-      "status": "failed",
-      "message": "expected to equal [2]: dos más dos debe ser cuatro",
-      "line": 4
-    }
-  ]
+  "status": "failed",
+  "error": null,
+  "summary": { "passing": 1, "failing": 1, "risky": 0, "pending": 1, "all_passed": false },
+  "tests": {
+    "failed": [
+      {
+        "file": "res://test/test_example.gd",
+        "test": "test_suma_basica",
+        "message": "expected to equal [2]: dos más dos debe ser cuatro",
+        "line": 4
+      }
+    ],
+    "risky": [],
+    "pending": [
+      {
+        "file": "res://test/test_example.gd",
+        "test": "test_suma_posterior",
+        "message": "waiting for player"
+      }
+    ],
+    "passed": { "res://test/test_example.gd": ["test_suma_ok"] }
+  }
 }
 ```
+
+`get_failures` devuelve siempre un objeto con una única clave `failures`: una
+lista de tests fallidos, `[]` cuando todas las pruebas pasaron y
+`{"failures": null}` cuando no hay resultados o la ejecución en sí falló; en ese
+caso usa el resultado de la herramienta de ejecución, que trae `error` y
+`errors`.
+
+En `orphans`, `source` es el script/nombre del nodo fugado tal como lo imprime
+GUT; `test` es solo el ámbito que se estaba ejecutando cuando GUT detectó la
+fuga, así que las fugas de autoloads pueden aparecer bajo cualquier test.
 
 ## Licencia
 

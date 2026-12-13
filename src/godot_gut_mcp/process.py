@@ -151,10 +151,7 @@ class ProcessHandle:
                 await self._task
         return self
 
-    def snapshot(self, tail: int = 4000) -> dict:
-        text = self.output_text
-        if tail and len(text) > tail:
-            text = text[-tail:]
+    def snapshot(self) -> dict:
         return {
             "process_id": self.process_id,
             "operation": self.operation,
@@ -167,7 +164,6 @@ class ProcessHandle:
             "timed_out": self.timed_out,
             "cancelled": self.cancelled,
             "error": self.error,
-            "output": text,
         }
 
     async def _monitor(self) -> None:
