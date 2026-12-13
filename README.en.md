@@ -11,8 +11,10 @@ structured form. It is built for the loop "the AI writes code -> runs the tests
 
 - Python 3.10 or newer
 - Godot 4.x
-- [GUT 9.x](https://github.com/bitwes/Gut) installed in your project
-  (`res://addons/gut/`)
+- [GUT 9.5.0+](https://github.com/bitwes/Gut) installed in your project
+  (`res://addons/gut/`). Older GUT versions are still attempted, but runs
+  return a `gut_version_warning` because their results may be incomplete or
+  unparseable.
 
 ## Installation
 
@@ -50,11 +52,11 @@ Add this to your `claude_desktop_config.json`:
 | Tool | What it does |
 |---|---|
 | `import_project_resources` | Imports pending or changed Godot assets on demand, optionally in the background |
-| `run_all_tests` | Runs the full test suite and returns a structured summary |
+| `run_all_tests` | Runs the full test suite and returns the compact result |
 | `run_test_file` | Runs one test script |
-| `get_failures` | Returns only failed tests, including the error message and line |
+| `get_failures` | Returns the failed tests of the last run, without rerunning them |
 | `run_godot` | Runs Godot with an arbitrary argument list |
-| `get_process_status` | Returns the state and recent output of a tracked process |
+| `get_process_status` | Returns the state of a tracked process |
 | `wait_for_process` | Waits for a background process to finish |
 | `cancel_process` | Stops a tracked process and its child processes |
 
@@ -71,7 +73,7 @@ environment, not per call; if an import is killed by the timeout, ask the user t
 raise it rather than retrying (a server restart is required).
 
 Call `import_project_resources`, or set `import_resources=true` on
-`run_all_tests`, `run_test_file`, `get_failures`, or `run_godot`, only when an
+`run_all_tests`, `run_test_file`, or `run_godot`, only when an
 importable asset was added or changed since the last import:
 
 - images: `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.tga`, `.bmp`, `.exr`,
@@ -101,9 +103,10 @@ server serializes imports and test runs, so a background import blocks tests
 until it finishes. Avoid starting `run_godot` during a background import: it is
 not serialized and uses the same `.godot` cache.
 
-Failure behavior: test tools continue after a non-zero import and add
-`import_warning`; `run_godot` and `import_project_resources` return an error.
-Timeouts and cancellations stop the run.
+Failure behavior: test tools continue after a non-zero import and report the
+import under `import` with `status: "failed"`; `run_godot` and
+`import_project_resources` return an error. Timeouts and cancellations stop the
+run.
 
 ## Process control
 
@@ -135,24 +138,45 @@ The timeout applies to every Godot process, including `import_project_resources`
 and the optional import step requested by `import_resources=true`. When it
 expires, the server terminates the process tree (on Windows with
 `taskkill /T /F`; on POSIX with `SIGKILL` to the process group) and returns a
-structured error containing the operation name, timeout value, duration, and
-captured output.
+structured error with the process id, status, exit code, duration and timeout.
 
 ## Example response
 
 ```json
 {
-  "summary": { "passing": 1, "failing": 1, "all_passed": false },
-  "tests": [
-    {
-      "test": "test_basic_sum",
-      "status": "failed",
-      "message": "expected to equal [2]: two plus two must be four",
-      "line": 4
-    }
-  ]
+  "status": "failed",
+  "error": null,
+  "summary": { "passing": 1, "failing": 1, "risky": 0, "pending": 1, "all_passed": false },
+  "tests": {
+    "failed": [
+      {
+        "file": "res://test/test_example.gd",
+        "test": "test_basic_sum",
+        "message": "expected to equal [2]: two plus two must be four",
+        "line": 4
+      }
+    ],
+    "risky": [],
+    "pending": [
+      {
+        "file": "res://test/test_example.gd",
+        "test": "test_basic_sum_later",
+        "message": "waiting for player"
+      }
+    ],
+    "passed": { "res://test/test_example.gd": ["test_basic_sum_ok"] }
+  }
 }
 ```
+
+`get_failures` always returns an object with a single `failures` key: a list of
+failed tests, `[]` when every test passed, and `{"failures": null}` when there
+are no results or the run itself errored — in that case use the run tool result,
+which carries `error` and `errors`.
+
+In `orphans`, `source` is the leaked node's script/name as GUT prints it; `test`
+is only the scope that was running when GUT noticed the leak, so autoload leaks
+can be filed under any test.
 
 ## License
 

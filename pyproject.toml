@@ -7,7 +7,8 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "brand", email = "brand.diego@proton.me" }]
 dependencies = [
-    "mcp[cli]>=1.28.1",
+    # mcp 2.x renamed FastMCP to MCPServer; this server uses the 1.x API.
+    "mcp[cli]>=1.28.1,<2",
 ]
 
 [project.scripts]

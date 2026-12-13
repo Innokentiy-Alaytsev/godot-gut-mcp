@@ -1,6 +1,7 @@
 """Command construction and process control for Godot/GUT."""
 
 import os
+from pathlib import Path
 from typing import Sequence
 
 from .process import OutputCallback, ProcessHandle, ProcessManager
@@ -54,6 +55,7 @@ class GutRunner:
         gdir: str | None = None,
         gtest: str | None = None,
         include_subdirs: bool = False,
+        junit_xml_file: str | None = None,
     ) -> list[str]:
         command = [
             self.godot,
@@ -74,6 +76,8 @@ class GutRunner:
                 command.append("-ginclude_subdirs")
         if gtest:
             command.append(f"-gtest={gtest}")
+        if junit_xml_file:
+            command.append(f"-gjunit_xml_file={Path(junit_xml_file).as_posix()}")
         return command
 
     async def run_tests(
@@ -81,6 +85,7 @@ class GutRunner:
         gdir: str | None = None,
         gtest: str | None = None,
         include_subdirs: bool = False,
+        junit_xml_file: str | None = None,
         on_output: OutputCallback | None = None,
         operation: str | None = None,
     ) -> ProcessHandle:
@@ -89,6 +94,7 @@ class GutRunner:
                 gdir=gdir,
                 gtest=gtest,
                 include_subdirs=include_subdirs,
+                junit_xml_file=junit_xml_file,
             ),
             operation=operation or "GUT test suite",
             env=self.env,
